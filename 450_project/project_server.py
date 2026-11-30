@@ -7,11 +7,17 @@ PORT = 12000
 
 total_moves = 0
 total_moves_lock = threading.Lock()
+peers = {}
+peers_access = threading.Lock()
+
+def send_line(conn, message):
+    conn.sendall((json.dumps(message) + "\n").encode("utf-8"))
 
 def handle_client(conn, addr):
     global total_moves
 
     print(f"Client Connected From {addr}")
+    player_name = None
 
     position = {"x": 0, "y": 0, "z": 0}
     
@@ -28,28 +34,57 @@ def handle_client(conn, addr):
             try:
                 message = json.loads(line)
 
-                new_x = position["x"] + message["dx"]
-                new_y = position["y"] + message["dy"]
-                new_z = position["z"] + message["dz"]
-                position["x"], position["y"], position["z"] = new_x, new_y, new_z
-                reply = {"type": "state", "x": new_x, "y": new_y, "z": new_z}
+                if message.get("type") == "register":
+                    name = message["name"]
+                    port = int(message["port"])
 
-                with total_moves_lock:
-                    total_moves += 1
+                    with peers_access:
+                        if name in peers:
+                            reply = {"type": "error", "reason": "name_taken"}
+                        else:
+                            peers[name] = (addr[0], port)
+                            player_name = name
+                            reply = {"type": "registered", "name": name}
+
                     count = total_moves
 
-            except (ValueError, KeyError, TypeError):
+                elif message.get("type") == "peers":
+                    with peers_access:
+                        others = []
+                        for peer_name, (peer_ip, peer_port) in peers.items():
+                            if peer_name != player_name:
+                                others.append({"name": peer_name, "ip": peer_ip, "port": peer_port})
+
+                    reply = {"type": "peers", "list": others}
+                    count = total_moves
+
+                else:
+                    new_x = position["x"] + message["dx"]
+                    new_y = position["y"] + message["dy"]
+                    new_z = position["z"] + message["dz"]
+                    position["x"], position["y"], position["z"] = new_x, new_y, new_z
+                    reply = {"type": "state", "x": new_x, "y": new_y, "z": new_z}
+
+                    with total_moves_lock:
+                        total_moves += 1
+                        count = total_moves
+
+            except (ValueError, KeyError, TypeError, AttributeError):
                 reply = {"type": "error", "reason": "bad_request"}
                 count = total_moves
 
             print(f"{addr} sent {line!r} -> {reply} (Total Moves: {count})")
 
-            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+            send_line(conn, reply)
 
     except (ConnectionResetError, BrokenPipeError):
         print(f"Lost Connection To {addr} Abruptly")
         
     finally:
+        if player_name is not None:
+            with peers_access:
+                peers.pop(player_name, None)
+
         conn.close()
 
 def main():
