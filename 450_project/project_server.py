@@ -26,9 +26,14 @@ def send_to_both(message):
             pass
 
 def send_boards():
+    names = {side: player["name"] for side, player in players.items()}
+
     for side, player in players.items():
+        board = game.view_for(side)
+        board["names"] = names
+
         try:
-            send_line(player["conn"], game.view_for(side))
+            send_line(player["conn"], board)
         except OSError:
             pass
 
@@ -138,11 +143,10 @@ def handle_client(conn, addr):
                                     send_boards()
                                 else:
                                     send_to_both({"type": "resolution", "events": events})
+                                    send_boards()
 
                                     if game.winner:
                                         send_to_both({"type": "game_over", "winner": game.winner, "name": players[game.winner]["name"]})
-                                    else:
-                                        send_boards()
 
                 else:
                     reply = {"type": "error", "reason": "bad_request"}

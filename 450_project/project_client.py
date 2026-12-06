@@ -3,15 +3,25 @@ import socket
 import sys
 import threading
 
+import pygame
+
+from game_window import WIDTH, HEIGHT, load_fonts, load_background, draw_frame, click_request
+
 SERVER_HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 SERVER_PORT = 12000
 LISTENING_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 PLAYER_NAME = sys.argv[3] if len(sys.argv) > 3 else None
 
 finished = threading.Event()
+state = None
+result = None
+log = []
 
 def send_line(conn, message):
     conn.sendall((json.dumps(message) + "\n").encode("utf-8"))
+
+def add_log(text):
+    log.append(text)
 
 def handle_peer(conn, addr):
     reader = conn.makefile("r", encoding = "utf-8")
@@ -21,10 +31,10 @@ def handle_peer(conn, addr):
 
         if line:
             message = json.loads(line)
-            print(f"\n[Peer {message['from']}]: {message['text']}")
+            add_log(f"[Peer {message['from']}]: {message['text']}")
 
     except (ValueError, KeyError, TypeError, ConnectionResetError):
-        print(f"\nCouldn't Decipher Message Sent From {addr}")
+        add_log(f"Couldn't Decipher Message Sent From {addr}")
 
     finally:
         conn.close()
@@ -43,14 +53,14 @@ def whisper(text, known_peers):
     parts = text.split(" ", 2)
 
     if len(parts) < 3:
-        print("Use: chat name message")
+        add_log("Use: chat name message")
         return
 
     target = parts[1]
     words = parts[2]
 
     if target not in known_peers:
-        print(f"Can't Find Anyone Named: {target}, Enter The Word peers First")
+        add_log(f"Can't Find Anyone Named: {target}, Enter The Word peers First")
         return
 
     ip, port = known_peers[target]
@@ -59,41 +69,9 @@ def whisper(text, known_peers):
     try:
         with socket.create_connection((ip, port), timeout = 5) as peer_conn:
             send_line(peer_conn, chat_message)
-        print(f"Message Sent To {target}")
+        add_log(f"Message Sent To {target}")
     except OSError:
-        print(f"Couldn't Reach {target}, They May Have Left")
-
-def card_text(card):
-    if card is None:
-        return "(empty)"
-
-    shield = f" +{card['shield']}shield" if card["shield"] else ""
-    return f"{card['type']}#{card['id']} {card['hp']}/{card['max_hp']}hp {card['ap']}ap{shield}"
-
-def lane_text(cards, lane):
-    return "A: " + card_text(cards.get((lane, "A"))).ljust(38) + "B: " + card_text(cards.get((lane, "B")))
-
-def show_board(state):
-    me = state["you"]
-    them = "right" if me == "left" else "left"
-
-    mine = {(c["lane"], c["slot"]): c for c in state[me]}
-    theirs = {(c["lane"], c["slot"]): c for c in state[them]}
-
-    whose = "YOUR TURN" if state["turn"] == me else "Opponent Is Playing"
-    first = "You Go First" if state["first"] == me else "They Go First"
-
-    print(f"\n=== Round {state['round']} | HP: You {state['hp'][me]}  Them {state['hp'][them]} | {first} | {whose} ===")
-
-    for lane in (1, 2, 3, 4):
-        print(f"Lane {lane}")
-        print("  YOU   " + lane_text(mine, lane))
-        print("  THEM  " + lane_text(theirs, lane))
-
-    print("Your Hand: " + (" | ".join(card_text(c) for c in state["hand"]) or "(empty)"))
-
-    if state["turn"] == me:
-        print("Commands: play <card id> <lane> <A or B>  |  done  |  peers  |  chat name message")
+        add_log(f"Couldn't Reach {target}, They May Have Left")
 
 def describe(event, me):
     mine = event["side"] == me
@@ -107,7 +85,7 @@ def describe(event, me):
 
     if kind == "direct_hit":
         victim = "You" if event["player"] == me else "Them"
-        return f"{owner} {event['attacker_type']} Hit {victim} Directly For {event['damage']} (HP Left: {event['hp']})"
+        return f"{owner} {event['attacker_type']} Hit {victim} Directly For {event['damage']} (HP Left: {max(0, event['hp'])})"
 
     if kind == "card_died":
         word = "Used Up And Went Back To The Deck" if event["reason"] == "spent" else "Was Defeated"
@@ -127,49 +105,63 @@ def describe(event, me):
 
     return str(event)
 
+def run_command(text, sock, known_peers):
+    text = text.strip()
+
+    if text == "peers":
+        send_line(sock, {"type": "peers"})
+    elif text == "done":
+        send_line(sock, {"type": "done"})
+    elif text.startswith("chat "):
+        whisper(text, known_peers)
+    else:
+        add_log("Commands: peers | chat name message")
+
 def listen_to_server(reader, my_side, known_peers):
+    global state, result
+
     try:
         while True:
             line = reader.readline()
 
             if not line:
-                print("\nServer Closed Connection (Press Enter To Quit)")
+                add_log("Server Closed Connection")
                 break
 
             reply = json.loads(line)
 
             if reply.get("type") == "board":
-                show_board(reply)
+                state = reply
 
             elif reply.get("type") == "resolution":
-                print("\n--- Battle ---")
+                add_log("--- Battle ---")
                 for event in reply["events"]:
-                    print("  " + describe(event, my_side))
+                    add_log(describe(event, my_side))
 
             elif reply.get("type") == "peers":
                 known_peers.clear()
 
                 if not reply["list"]:
-                    print("\nNo Other Players Online Right Now")
+                    add_log("No Other Players Online Right Now")
                 else:
                     for peer in reply["list"]:
                         known_peers[peer["name"]] = (peer["ip"], peer["port"])
-                        print(f"  {peer['name']} at {peer['ip']}:{peer['port']}")
+                        add_log(f"{peer['name']} at {peer['ip']}:{peer['port']}")
 
             elif reply.get("type") == "game_over":
                 if reply.get("reason") == "opponent_left":
-                    print("\nYour Opponent Left, You Win By Default (Press Enter To Quit)")
+                    result = "OPPONENT LEFT, YOU WIN"
                 elif reply["winner"] == my_side:
-                    print("\n*** YOU WIN *** (Press Enter To Quit)")
+                    result = "YOU WIN"
                 else:
-                    print("\n*** YOU LOSE *** (Press Enter To Quit)")
+                    result = "YOU LOSE"
                 break
 
             else:
-                print(f"\nSERVER ERROR: {reply.get('reason')}")
+                add_log(f"Server Error: {reply.get('reason')}")
 
     except (ValueError, KeyError, OSError):
-        print("\nLost Connection To Server (Press Enter To Quit)")
+        add_log("Lost Connection To Server")
 
     finally:
         finished.set()
@@ -233,35 +225,47 @@ def main():
         thread = threading.Thread(target = listen_to_server, args = (reader, reply["side"], known_peers), daemon = True)
         thread.start()
 
-        while not finished.is_set():
-            text = input("> ")
+        pygame.init()
+        screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        pygame.display.set_caption(f"Card Game - {PLAYER_NAME}")
+        fonts = load_fonts()
+        background = load_background()
 
-            if finished.is_set() or not text.strip():
-                break
+        selected = None
+        typed = ""
+        clock = pygame.time.Clock()
+        running = True
 
-            if text.startswith("chat "):
-                whisper(text, known_peers)
-                continue
+        while running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    running = False
 
-            if text.strip() == "peers":
-                request = {"type": "peers"}
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    request, selected = click_request(event.pos, state, selected, result is not None)
 
-            elif text.strip() == "done":
-                request = {"type": "done"}
+                    if request:
+                        send_line(sock, request)
 
-            elif text.startswith("play "):
-                try:
-                    _, card_id, lane, slot = text.split()
-                    request = {"type": "play_card", "card_id": int(card_id), "lane": int(lane), "slot": slot.upper()}
-                except ValueError:
-                    print("Use: play <card id> <lane 1-4> <A or B>  (Example: play 12 2 A)")
-                    continue
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_RETURN:
+                        run_command(typed, sock, known_peers)
+                        typed = ""
+                    elif event.key == pygame.K_BACKSPACE:
+                        typed = typed[:-1]
+                    elif event.key == pygame.K_ESCAPE:
+                        typed = ""
+                    elif event.unicode and event.unicode.isprintable():
+                        typed += event.unicode
 
-            else:
-                print("Commands: play <card id> <lane> <A or B>  |  done  |  peers  |  chat name message")
-                continue
+            current = state
 
-            send_line(sock, request)
+            if selected is not None and (current is None or selected not in [c["id"] for c in current["hand"]]):
+                selected = None
+
+            draw_frame(screen, fonts, background, current, selected, typed, log, result, finished.is_set())
+            pygame.display.flip()
+            clock.tick(30)
 
     except socket.timeout:
         print("No Reply Within 5 Seconds -- Is The Server Running?")
@@ -273,6 +277,7 @@ def main():
         print("\nIs Leaving The Game, Peace Bro")
 
     finally:
+        pygame.quit()
         peer_sock.close()
         sock.close()
 
