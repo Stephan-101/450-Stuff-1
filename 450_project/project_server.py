@@ -2,25 +2,70 @@ import json
 import socket
 import threading
 
+from game_logic import Game, other
+
 HOST = "0.0.0.0"
 PORT = 12000
 
-total_moves = 0
-total_moves_lock = threading.Lock()
+game = None
+players = {}
+game_lock = threading.Lock()
+send_lock = threading.Lock()
 peers = {}
 peers_access = threading.Lock()
 
 def send_line(conn, message):
-    conn.sendall((json.dumps(message) + "\n").encode("utf-8"))
+    with send_lock:
+        conn.sendall((json.dumps(message) + "\n").encode("utf-8"))
+
+def send_to_both(message):
+    for player in players.values():
+        try:
+            send_line(player["conn"], message)
+        except OSError:
+            pass
+
+def send_boards():
+    for side, player in players.items():
+        try:
+            send_line(player["conn"], game.view_for(side))
+        except OSError:
+            pass
+
+def join_game(conn, name):
+    global game
+
+    with game_lock:
+        if game is not None or len(players) >= 2:
+            return None
+
+        side = "left" if "left" not in players else "right"
+        players[side] = {"name": name, "conn": conn}
+
+        if len(players) == 2:
+            game = Game()
+            game.start()
+
+        return side
+
+def leave_game(side):
+    global game
+
+    with game_lock:
+        players.pop(side, None)
+
+        if game is not None and game.winner is None:
+            game.winner = other(side)
+            send_to_both({"type": "game_over", "winner": other(side), "reason": "opponent_left"})
+
+        if not players:
+            game = None
 
 def handle_client(conn, addr):
-    global total_moves
-
     print(f"Client Connected From {addr}")
     player_name = None
+    player_side = None
 
-    position = {"x": 0, "y": 0, "z": 0}
-    
     reader = conn.makefile("r", encoding = "utf-8")
 
     try:
@@ -30,6 +75,8 @@ def handle_client(conn, addr):
             if not line:
                 print(f"Client {addr} Disconnected")
                 break
+
+            push_boards = False
 
             try:
                 message = json.loads(line)
@@ -42,11 +89,16 @@ def handle_client(conn, addr):
                         if name in peers:
                             reply = {"type": "error", "reason": "name_taken"}
                         else:
-                            peers[name] = (addr[0], port)
-                            player_name = name
-                            reply = {"type": "registered", "name": name}
+                            side = join_game(conn, name)
 
-                    count = total_moves
+                            if side is None:
+                                reply = {"type": "error", "reason": "game_full"}
+                            else:
+                                peers[name] = (addr[0], port)
+                                player_name = name
+                                player_side = side
+                                reply = {"type": "registered", "name": name, "side": side}
+                                push_boards = game is not None
 
                 elif message.get("type") == "peers":
                     with peers_access:
@@ -56,34 +108,67 @@ def handle_client(conn, addr):
                                 others.append({"name": peer_name, "ip": peer_ip, "port": peer_port})
 
                     reply = {"type": "peers", "list": others}
-                    count = total_moves
+
+                elif message.get("type") == "play_card":
+                    with game_lock:
+                        if game is None:
+                            reply = {"type": "error", "reason": "waiting_for_opponent"}
+                        else:
+                            reason = game.play_card(player_side, int(message["card_id"]), int(message["lane"]), str(message["slot"]).upper())
+
+                            if reason:
+                                reply = {"type": "error", "reason": reason}
+                            else:
+                                reply = None
+                                send_boards()
+
+                elif message.get("type") == "done":
+                    with game_lock:
+                        if game is None:
+                            reply = {"type": "error", "reason": "waiting_for_opponent"}
+                        else:
+                            reason, events = game.done(player_side)
+
+                            if reason:
+                                reply = {"type": "error", "reason": reason}
+                            else:
+                                reply = None
+
+                                if events is None:
+                                    send_boards()
+                                else:
+                                    send_to_both({"type": "resolution", "events": events})
+
+                                    if game.winner:
+                                        send_to_both({"type": "game_over", "winner": game.winner, "name": players[game.winner]["name"]})
+                                    else:
+                                        send_boards()
 
                 else:
-                    new_x = position["x"] + message["dx"]
-                    new_y = position["y"] + message["dy"]
-                    new_z = position["z"] + message["dz"]
-                    position["x"], position["y"], position["z"] = new_x, new_y, new_z
-                    reply = {"type": "state", "x": new_x, "y": new_y, "z": new_z}
-
-                    with total_moves_lock:
-                        total_moves += 1
-                        count = total_moves
+                    reply = {"type": "error", "reason": "bad_request"}
 
             except (ValueError, KeyError, TypeError, AttributeError):
                 reply = {"type": "error", "reason": "bad_request"}
-                count = total_moves
 
-            print(f"{addr} sent {line!r} -> {reply} (Total Moves: {count})")
+            print(f"{addr} ({player_side}) sent {line!r} -> {reply or 'boards sent'}")
 
-            send_line(conn, reply)
+            if reply is not None:
+                send_line(conn, reply)
+
+            if push_boards:
+                with game_lock:
+                    send_boards()
 
     except (ConnectionResetError, BrokenPipeError):
         print(f"Lost Connection To {addr} Abruptly")
-        
+
     finally:
         if player_name is not None:
             with peers_access:
                 peers.pop(player_name, None)
+
+        if player_side is not None:
+            leave_game(player_side)
 
         conn.close()
 
@@ -106,7 +191,6 @@ def main():
 
     finally:
         server_sock.close()
-
 
 if __name__ == "__main__":
     main()
